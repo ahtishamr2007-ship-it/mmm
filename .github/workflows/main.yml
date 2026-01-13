@@ -1,0 +1,154 @@
+on: mmm
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    # MUST run on a self-hosted Windows runner you control.
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 1440
+
+    steps:
+      - name: Configure Core RDP Settings (secure)
+        run: |
+          # Enable Remote Desktop but require Network Level Authentication (NLA)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Enable Network Level Authentication
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force
+
+          # Use Negotiate/TLS security layer (1 = Negotiate). Use 2 if you require TLS.
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 1 -Force
+
+          # Remove any existing rule with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" || Write-Host "No existing rule to delete"
+
+          # Allow incoming RDP only from the Tailscale private address space (100.64.0.0/10)
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10 profile=any
+
+          # Restart the Remote Desktop service to apply changes
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password (least privilege)
+        shell: powershell
+        run: |
+          $username = "rdpuser"
+          # Generate a 16-character strong password (4 upper, 4 lower, 4 digits, 4 special)
+          $upper = [char[]](65..90)
+          $lower = [char[]](97..122)
+          $digits = [char[]](48..57)
+          $special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+
+          $pwChars = @()
+          $pwChars += $upper | Get-Random -Count 4
+          $pwChars += $lower | Get-Random -Count 4
+          $pwChars += $digits | Get-Random -Count 4
+          $pwChars += $special | Get-Random -Count 4
+          $password = -join ($pwChars | Sort-Object { Get-Random })
+
+          # Mask the password so it doesn't appear in logs
+          Write-Host "::add-mask::$password"
+
+          $existing = Get-LocalUser -Name $username -ErrorAction SilentlyContinue
+          if ($existing) {
+              Write-Host "User $username already exists. Updating password and ensuring membership."
+              $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+              Set-LocalUser -Name $username -Password $securePass
+          } else {
+              $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+              New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -Description "Temp RDP user created by workflow"
+          }
+
+          # Add to Remote Desktop Users only (least privilege)
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction Stop
+
+          # Persist the IP-less credential reference for later steps only (do not print raw password)
+          # Use GITHUB_ENV to pass a note; the actual password is masked above.
+          "RDP_USER=$username" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if (-not (Get-LocalUser -Name $username)) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Tailscale (recommended: use your controlled package repo)
+        shell: powershell
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installerPath = Join-Path $env:TEMP "tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
+          # Use ArgumentList elements to avoid quoting issues
+          Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", $installerPath, "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        shell: powershell
+        env:
+          # The TAILSCALE_AUTH_KEY should be a short-lived, scoped secret.
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if (-not $env:TAILSCALE_AUTH_KEY) {
+              Write-Error "TAILSCALE_AUTH_KEY secret not set. Aborting."
+              exit 1
+          }
+
+          $host = "gh-runner-$env:GITHUB_RUN_ID"
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="$host" --accept-routes=false --accept-dns=false
+
+          # Wait for Tailscale to assign an IPv4 address (trim whitespace).
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              $out = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null
+              if ($out) {
+                  $tsIP = ($out | Select-Object -First 1).Trim()
+              }
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned after retries. Exiting."
+              exit 1
+          }
+
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify RDP Accessibility
+        shell: powershell
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
+          $target = $env:TAILSCALE_IP
+          if (-not $target) { Write-Error "No Tailscale IP available"; exit 1 }
+
+          $testResult = Test-NetConnection -ComputerName $target -Port 3389 -WarningAction SilentlyContinue
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed (target: $target)"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Keep Runner Available (bounded)
+        shell: powershell
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: (masked in logs)"
+          Write-Host "==================`n"
+
+          # Keep runner active for a bounded period (minutes). Change KEEP_ALIVE_MINUTES as needed.
+          $keepAliveMinutes = 60
+          $endTime = (Get-Date).AddMinutes($keepAliveMinutes)
+          while ((Get-Date) -lt $endTime) {
+              Write-Host "[$(Get-Date)] RDP available via Tailscale ($env:TAILSCALE_IP). Remaining minutes: $(( $endTime - (Get-Date) ).TotalMinutes.ToString("F0"))"
+              Start-Sleep -Seconds 30
+          }
+
+          Write-Host "Keep-alive period finished. Workflow will end and runner will be reclaimed."
